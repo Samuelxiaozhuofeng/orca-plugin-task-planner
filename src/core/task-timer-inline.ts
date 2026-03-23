@@ -201,28 +201,51 @@ export function setupTaskTimerInlineWidgets(
     }
   }
 
-  const maybeNotifyPomodoroCompletion = () => {
+  const maybeAutoPausePomodoroCompletion = (): boolean => {
     if (activePomodoroSession == null) {
-      return
+      return false
     }
 
+    const session = activePomodoroSession
+    const nextCycle = session.completedCyclesNotified + 1
+    const nextCycleElapsedMs = nextCycle * POMODORO_DURATION_MS
     const totalElapsedMs = Math.max(
-      activePomodoroSession.elapsedMs,
-      activePomodoroSession.elapsedMs + Date.now() - activePomodoroSession.startedAt,
+      session.elapsedMs,
+      session.elapsedMs + Date.now() - session.startedAt,
     )
-    const completedCycles = Math.floor(totalElapsedMs / POMODORO_DURATION_MS)
-    if (completedCycles <= activePomodoroSession.completedCyclesNotified) {
-      return
+    if (totalElapsedMs < nextCycleElapsedMs) {
+      return false
     }
 
-    for (
-      let cycle = activePomodoroSession.completedCyclesNotified + 1;
-      cycle <= completedCycles;
-      cycle += 1
-    ) {
-      notifyPomodoroCycleCompleted(activePomodoroSession, cycle)
+    notifyPomodoroCycleCompleted(session, nextCycle)
+    session.completedCyclesNotified = nextCycle
+
+    if (autoStoppingTaskIds.has(session.taskId)) {
+      return true
     }
-    activePomodoroSession.completedCyclesNotified = completedCycles
+
+    autoStoppingTaskIds.add(session.taskId)
+    // 在番茄钟边界精确暂停，避免恢复后直接从下一轮的若干秒后开始。
+    const boundaryNowMs =
+      session.startedAt +
+      Math.max(0, nextCycleElapsedMs - session.elapsedMs)
+
+    void stopTaskTimer({
+      blockId: session.taskId,
+      sourceBlockId: session.sourceBlockId,
+      schema,
+      nowMs: boundaryNowMs,
+    })
+      .catch((error) => {
+        console.error(error)
+      })
+      .finally(() => {
+        autoStoppingTaskIds.delete(session.taskId)
+        void syncActivePomodoroSession()
+        scheduleRefresh(0)
+      })
+
+    return true
   }
 
   const syncActivePomodoroSession = async () => {
@@ -303,13 +326,16 @@ export function setupTaskTimerInlineWidgets(
       return
     }
 
+    let autoPausingPomodoro = false
     if (settings.taskTimerMode === "pomodoro") {
-      maybeNotifyPomodoroCompletion()
+      autoPausingPomodoro = maybeAutoPausePomodoroCompletion()
     } else {
       activePomodoroSession = null
     }
 
-    maybeCheckpoint()
+    if (!autoPausingPomodoro) {
+      maybeCheckpoint()
+    }
 
     const blocks = Array.from(document.querySelectorAll(".orca-block[data-id]"))
     for (const blockNode of blocks) {
